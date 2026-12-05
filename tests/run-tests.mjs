@@ -213,6 +213,65 @@ check("member tokens unguessable", alice.data.token.length >= 32 && alice.data.t
   check("reveal shows recipient hints only", aliceReveal.data.recipientHints.length >= 0 && !("token" in aliceReveal.data));
 }
 
+// 10. Stale-reading store: the live bug. Replay the production scenario.
+process.env.SANTA_STORE = "stale";
+{
+  const g = await call(apiBase, "/api/groups", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name: "Stale group" }),
+  });
+  check("stale: create group 201", g.status === 201);
+  const gid = g.data.id;
+  const org = g.data.organizerToken;
+  async function sjoin(name, hints) {
+    return call(apiBase, `/api/groups/${gid}/join`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name, hints }),
+    });
+  }
+  const ana = await sjoin("Ana", ["Socks"]);
+  const budi = await sjoin("Budi", ["Book"]);
+  const cici = await sjoin("Cici", ["Tea"]);
+  check("stale: Ana joins 201", ana.status === 201);
+  check("stale: Budi joins 201", budi.status === 201);
+  check("stale: Cici joins 201", cici.status === 201);
+  const view = await call(apiBase, `/api/groups/${gid}`);
+  check("stale: all 3 members kept", view.status === 200 && view.data.memberCount === 3);
+  const lock = await call(apiBase, `/api/groups/${gid}/lock`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ organizerToken: org }),
+  });
+  check("stale: lock 200", lock.status === 200 && lock.data.locked === true);
+  const dedi = await sjoin("Dedi", []);
+  check("stale: join after lock 409", dedi.status === 409);
+  const draw = await call(apiBase, `/api/groups/${gid}/draw`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ organizerToken: org }),
+  });
+  check("stale: draw 200", draw.status === 200 && draw.data.drawn === true);
+  const draw2 = await call(apiBase, `/api/groups/${gid}/draw`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ organizerToken: org }),
+  });
+  check("stale: second draw 409", draw2.status === 409);
+  let staleRevealOk = true;
+  for (const m of [ana, budi, cici]) {
+    const r = await call(apiBase, `/api/groups/${gid}/reveal?token=${m.data.token}`);
+    if (r.status !== 200) { staleRevealOk = false; break; }
+    if (r.data.yourName !== m.data.name) { staleRevealOk = false; break; }
+    if (r.data.recipientName === m.data.name) { staleRevealOk = false; break; }
+  }
+  check("stale: every reveal works, derangement holds", staleRevealOk);
+  const finalView = await call(apiBase, `/api/groups/${gid}`);
+  check("stale: final memberCount still 3", finalView.data.memberCount === 3);
+}
+process.env.SANTA_STORE = "memory";
+
 api.close();
 
 // 10. Static folder serves the main page

@@ -69,7 +69,45 @@ function blobsStore(): KVStore {
 
 function dataStore(): KVStore {
   if (process.env.SANTA_STORE === "memory") return memoryStore("santa-shuffle");
+  if (process.env.SANTA_STORE === "stale") return staleStore("santa-shuffle");
   return blobsStore();
+}
+
+// Stale-reading store (local tests only). Simulates Netlify Blobs reads
+// returning stale values for a few reads after a write: a changed write
+// stays invisible for STALE_READS reads, then converges. Re-writing
+// identical content does not re-arm the lag.
+const STALE_READS = 3;
+const staleStores = new Map<string, { visible: Map<string, string | null>; pending: Map<string, { value: string; readsLeft: number }> }>();
+
+function staleStore(name: string): KVStore {
+  let state = staleStores.get(name);
+  if (!state) {
+    state = { visible: new Map<string, string | null>(), pending: new Map<string, { value: string; readsLeft: number }>() };
+    staleStores.set(name, state);
+  }
+  const { visible, pending } = state;
+  return {
+    get: async (key: string) => {
+      const p = pending.get(key);
+      if (p) {
+        if (p.readsLeft > 0) {
+          p.readsLeft--;
+          return visible.get(key) ?? null;
+        }
+        visible.set(key, p.value);
+        pending.delete(key);
+        return p.value;
+      }
+      return visible.get(key) ?? null;
+    },
+    set: async (key: string, value: string) => {
+      const p = pending.get(key);
+      const effective = p ? p.value : (visible.get(key) ?? null);
+      if (effective === value) return;
+      pending.set(key, { value, readsLeft: STALE_READS });
+    },
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -116,6 +154,46 @@ async function loadGroup(store: KVStore, id: string): Promise<Group | null> {
 
 async function saveGroup(store: KVStore, group: Group): Promise<void> {
   await store.set(`group:${group.id}`, JSON.stringify(group));
+}
+
+// Netlify Blobs reads can return stale values for seconds after a write,
+// so a plain read-modify-write can silently drop a concurrent update. Every
+// mutation therefore saves, re-reads, and compares; on mismatch it reloads
+// the freshest state, re-applies the mutation idempotently, and retries.
+const VERIFY_ATTEMPTS = 8;
+const VERIFY_BACKOFF_MS = [250, 250, 500, 500, 1000, 1000, 2000, 2000];
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+type Reapply = "applied" | "already" | "locked" | "full" | "not-locked" | "too-few" | "conflict";
+
+async function saveGroupVerified(
+  store: KVStore,
+  group: Group,
+  reapply: (fresh: Group) => Reapply,
+): Promise<Group | Reapply | null> {
+  const fresh0 = await loadGroup(store, group.id);
+  let current = group;
+  if (fresh0) {
+    const result = reapply(fresh0);
+    if (result !== "applied" && result !== "already") return result;
+    current = fresh0;
+  }
+  for (let attempt = 0; attempt < VERIFY_ATTEMPTS; attempt++) {
+    await saveGroup(store, current);
+    const seen = await loadGroup(store, current.id);
+    if (seen && JSON.stringify(seen) === JSON.stringify(current)) return seen;
+    if (attempt === VERIFY_ATTEMPTS - 1) break;
+    await sleep(VERIFY_BACKOFF_MS[Math.min(attempt, VERIFY_BACKOFF_MS.length - 1)]);
+    const fresh = await loadGroup(store, current.id);
+    if (!fresh) continue;
+    const result = reapply(fresh);
+    if (result !== "applied" && result !== "already") return result;
+    current = fresh;
+  }
+  return null;
 }
 
 function publicGroup(group: Group) {
@@ -189,9 +267,12 @@ export default async (req: Request, _context: Context): Promise<Response> => {
       members: [],
       assignments: null,
     };
-    await saveGroup(store, group);
+    const saved = await saveGroupVerified(store, group, (fresh) =>
+      JSON.stringify(fresh) === JSON.stringify(group) ? "already" : "conflict",
+    );
+    if (saved === null || typeof saved === "string") return error("Storage is temporarily unavailable, please try again", 503);
     return json(
-      { id: group.id, name: group.name, organizerToken: group.organizerToken },
+      { id: saved.id, name: saved.name, organizerToken: saved.organizerToken },
       201,
     );
   }
@@ -238,7 +319,16 @@ export default async (req: Request, _context: Context): Promise<Response> => {
       token: newToken(),
     };
     group.members.push(member);
-    await saveGroup(store, group);
+    const saved = await saveGroupVerified(store, group, (fresh) => {
+      if (fresh.members.some((m) => m.id === member.id)) return "already";
+      if (fresh.locked) return "locked";
+      if (fresh.members.length >= MAX_MEMBERS) return "full";
+      fresh.members.push(member);
+      return "applied";
+    });
+    if (saved === null) return error("Storage is temporarily unavailable, please try again", 503);
+    if (saved === "locked") return error("This group is locked, no new members can join", 409);
+    if (saved === "full") return error("This group is full", 409);
     return json({ memberId: member.id, name: member.name, token: member.token }, 201);
   }
 
@@ -253,8 +343,17 @@ export default async (req: Request, _context: Context): Promise<Response> => {
       return error("Need at least 2 members to lock the group", 400);
     }
     group.locked = true;
-    await saveGroup(store, group);
-    return json(publicGroup(group));
+    const saved = await saveGroupVerified(store, group, (fresh) => {
+      if (fresh.locked) return "already";
+      if (fresh.members.length < 2) return "too-few";
+      fresh.locked = true;
+      return "applied";
+    });
+    if (saved === null) return error("Storage is temporarily unavailable, please try again", 503);
+    if (saved === "too-few") return error("Need at least 2 members to lock the group", 400);
+    if (saved === "already") return error("Group is already locked", 409);
+    if (typeof saved === "string") return error("Storage is temporarily unavailable, please try again", 503);
+    return json(publicGroup(saved));
   }
 
   // POST /api/groups/:id/draw - organizer draws once, after lock.
@@ -277,8 +376,22 @@ export default async (req: Request, _context: Context): Promise<Response> => {
     }
     group.assignments = assignments;
     group.drawn = true;
-    await saveGroup(store, group);
-    return json({ drawn: true, memberCount: ids.length });
+    const saved = await saveGroupVerified(store, group, (fresh) => {
+      if (fresh.drawn) return "already";
+      if (!fresh.locked) return "not-locked";
+      const freshIds = fresh.members.map((m) => m.id);
+      const freshShuffled = derange(freshIds);
+      const freshAssignments: Record<string, string> = {};
+      for (let i = 0; i < freshIds.length; i++) freshAssignments[freshIds[i]] = freshShuffled[i];
+      fresh.assignments = freshAssignments;
+      fresh.drawn = true;
+      return "applied";
+    });
+    if (saved === null) return error("Storage is temporarily unavailable, please try again", 503);
+    if (saved === "not-locked") return error("Lock the group before the draw", 409);
+    if (saved === "already") return error("The draw has already happened, it cannot run twice", 409);
+    if (typeof saved === "string") return error("Storage is temporarily unavailable, please try again", 503);
+    return json({ drawn: true, memberCount: saved.members.length });
   }
 
   // GET /api/groups/:id/reveal?token=... - a token reveals only its own
