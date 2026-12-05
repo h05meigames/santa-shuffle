@@ -1,0 +1,1 @@
+{"dependencies":{"@netlify/blobs":"^11.1.12","@netlify/server":"^0.1.6"},"description":"Secret Santa group draw. Netlify Server + Netlify Blobs.","devDependencies":{"@types/node":"^26.6.11","typescript":"^7.0.2"},"license":"MIT","name":"santa-shuffle","private":true,"scripts":{"test":"node tests/run-tests.mjs","typecheck":"tsc --noEmit"},"type":"module","version":"1.0.0"}

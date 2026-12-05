@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Santa Shuffle - Secret Santa Draw</title>
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<header>
+  <h1>Santa Shuffle</h1>
+  <p class="tagline">Secret Santa, shuffled fairly. No one draws themselves.</p>
+</header>
+
+<main>
+  <section id="view-landing">
+    <h2>Start a Secret Santa group</h2>
+    <p>Create a group, share the link, and let everyone join with their gift hints. When everyone is in, lock the group and draw names.</p>
+    <form id="form-create">
+      <label for="group-name">Group name</label>
+      <input id="group-name" type="text" maxlength="60" placeholder="e.g. Office Holiday Crew" required>
+      <button type="submit">Create group</button>
+    </form>
+    <h3>How it works</h3>
+    <ol>
+      <li>The organizer creates a group and shares the link.</li>
+      <li>Members join with their name and up to 3 gift hints.</li>
+      <li>The organizer locks the group, then draws. Everyone gets a secret link that reveals only their own recipient.</li>
+    </ol>
+  </section>
+
+  <section id="view-group" hidden>
+    <h2 id="group-title"></h2>
+    <p id="group-status"></p>
+    <h3>Members</h3>
+    <ul id="member-list"></ul>
+
+    <div id="share-box">
+      <label for="share-link">Share link</label>
+      <input id="share-link" type="text" readonly>
+      <button id="btn-copy" type="button">Copy link</button>
+    </div>
+
+    <form id="form-join">
+      <h3>Join this group</h3>
+      <label for="join-name">Your name</label>
+      <input id="join-name" type="text" maxlength="40" placeholder="Your name" required>
+      <label>Gift hints (up to 3)</label>
+      <input class="hint" type="text" maxlength="80" placeholder="Hint 1: something you would love">
+      <input class="hint" type="text" maxlength="80" placeholder="Hint 2 (optional)">
+      <input class="hint" type="text" maxlength="80" placeholder="Hint 3 (optional)">
+      <button type="submit">Join group</button>
+    </form>
+
+    <div id="join-success" hidden>
+      <p>You joined! Keep this secret link safe, it reveals your recipient after the draw:</p>
+      <input id="reveal-link" type="text" readonly>
+      <button id="btn-copy-reveal" type="button">Copy my secret link</button>
+    </div>
+
+    <div id="organizer-box" hidden>
+      <h3>Organizer controls</h3>
+      <p id="organizer-note"></p>
+      <button id="btn-lock" type="button">Lock group</button>
+      <button id="btn-draw" type="button">Draw names</button>
+    </div>
+  </section>
+
+  <section id="view-reveal" hidden>
+    <h2>Your Secret Santa assignment</h2>
+    <p id="reveal-pending" hidden>The draw has not happened yet. Check back after the organizer draws names.</p>
+    <div id="reveal-result" hidden>
+      <p><span id="reveal-you"></span>, you are giving a gift to:</p>
+      <p class="recipient" id="reveal-recipient"></p>
+      <h3>Their gift hints</h3>
+      <ul id="reveal-hints"></ul>
+      <p class="note">Keep it secret. Happy gifting!</p>
+    </div>
+  </section>
+
+  <p id="message" role="status"></p>
+</main>
+
+<footer>
+  <p>Santa Shuffle runs on Netlify Server. The draw happens server side, so no one can peek at assignments.</p>
+</footer>
+
+<script src="/app.js"></script>
+</body>
+</html>
