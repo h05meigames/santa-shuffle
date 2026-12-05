@@ -270,6 +270,82 @@ process.env.SANTA_STORE = "stale";
   const finalView = await call(apiBase, `/api/groups/${gid}`);
   check("stale: final memberCount still 3", finalView.data.memberCount === 3);
 }
+
+// 11. Stale-long store: lag far beyond the round-1 verify budget (25 reads
+// per write). Strong reads bypass the lag, so the full flow still passes.
+process.env.SANTA_STORE = "stale-long";
+{
+  const g = await call(apiBase, "/api/groups", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name: "Stale-long group" }),
+  });
+  check("stale-long: create group 201", g.status === 201);
+  const gid = g.data.id;
+  const org = g.data.organizerToken;
+  async function ljoin(name, hints) {
+    return call(apiBase, `/api/groups/${gid}/join`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name, hints }),
+    });
+  }
+  const ana = await ljoin("Ana", ["Socks"]);
+  const budi = await ljoin("Budi", ["Book"]);
+  const cici = await ljoin("Cici", ["Tea"]);
+  check("stale-long: Ana joins 201", ana.status === 201);
+  check("stale-long: Budi joins 201", budi.status === 201);
+  check("stale-long: Cici joins 201", cici.status === 201);
+  const view = await call(apiBase, `/api/groups/${gid}`);
+  check("stale-long: all 3 members kept", view.status === 200 && view.data.memberCount === 3);
+  const lock = await call(apiBase, `/api/groups/${gid}/lock`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ organizerToken: org }),
+  });
+  check("stale-long: lock 200", lock.status === 200 && lock.data.locked === true);
+  const dedi = await ljoin("Dedi", []);
+  check("stale-long: join after lock 409", dedi.status === 409);
+  const draw = await call(apiBase, `/api/groups/${gid}/draw`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ organizerToken: org }),
+  });
+  check("stale-long: draw 200", draw.status === 200 && draw.data.drawn === true);
+  const draw2 = await call(apiBase, `/api/groups/${gid}/draw`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ organizerToken: org }),
+  });
+  check("stale-long: second draw 409", draw2.status === 409);
+  let longRevealOk = true;
+  for (const m of [ana, budi, cici]) {
+    const r = await call(apiBase, `/api/groups/${gid}/reveal?token=${m.data.token}`);
+    if (r.status !== 200) { longRevealOk = false; break; }
+    if (r.data.yourName !== m.data.name) { longRevealOk = false; break; }
+    if (r.data.recipientName === m.data.name) { longRevealOk = false; break; }
+  }
+  check("stale-long: every reveal works, derangement holds", longRevealOk);
+  const health = await call(apiBase, "/api/health");
+  check("stale-long: health reports strong consistency", health.data.consistency === "strong");
+}
+
+// 12. Stale-nostrong store: the runtime has no uncached edge, so strong
+// reads throw BlobsConsistencyError and the server falls back to eventual
+// reads. Under 25-read lag the create cannot converge in budget, so it
+// must answer an honest 503 (no false success), and health must report
+// the fallback.
+process.env.SANTA_STORE = "stale-nostrong";
+{
+  const g = await call(apiBase, "/api/groups", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name: "Nostrong group" }),
+  });
+  check("stale-nostrong: create without strong reads answers 503, not a false 201", g.status === 503);
+  const health = await call(apiBase, "/api/health");
+  check("stale-nostrong: health reports eventual consistency", health.data.consistency === "eventual");
+}
 process.env.SANTA_STORE = "memory";
 
 api.close();

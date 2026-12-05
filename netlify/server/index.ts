@@ -37,7 +37,7 @@ interface Group {
 // tests only) an in-memory store with the same interface is used instead.
 // ---------------------------------------------------------------------------
 interface KVStore {
-  get(key: string): Promise<string | null>;
+  get(key: string, opts?: { strong?: boolean }): Promise<string | null>;
   set(key: string, value: string): Promise<void>;
 }
 
@@ -60,27 +60,73 @@ function memoryStore(name: string): KVStore {
 function blobsStore(): KVStore {
   const store = getStore("santa-shuffle");
   return {
-    get: (key: string) => store.get(key, { type: "text" }),
+    get: (key: string, opts?: { strong?: boolean }) =>
+      opts?.strong
+        ? store.get(key, { type: "text", consistency: "strong" })
+        : store.get(key, { type: "text" }),
     set: async (key: string, value: string) => {
       await store.set(key, value);
     },
   };
 }
 
+// Whether strong reads work in this runtime. Unknown until the first
+// strong read is attempted; "eventual" once the runtime answers
+// BlobsConsistencyError (no uncached edge configured for strong reads).
+let strongReadStatus: "unknown" | "strong" | "eventual" = "unknown";
+let strongUnavailable = false;
+
+// A strong read asks Blobs to bypass its edge cache. Some runtimes have
+// no uncached edge for strong reads, so the SDK throws
+// BlobsConsistencyError; this wrapper detects that once and falls back
+// to eventual reads for the rest of the process lifetime. The
+// verify-after-write loop stays as the safety net either way.
+function withStrongFallback(inner: KVStore): KVStore {
+  return {
+    get: async (key: string, opts?: { strong?: boolean }) => {
+      if (opts?.strong && !strongUnavailable) {
+        try {
+          const value = await inner.get(key, { strong: true });
+          strongReadStatus = "strong";
+          return value;
+        } catch (err) {
+          if (err instanceof Error && err.name === "BlobsConsistencyError") {
+            strongUnavailable = true;
+            strongReadStatus = "eventual";
+            return inner.get(key);
+          }
+          throw err;
+        }
+      }
+      // No strong read was requested, or strong reads are known to be
+      // unavailable: a plain eventual read. Never forward { strong: true }
+      // to the inner store here, or it would throw again.
+      return inner.get(key);
+    },
+    set: (key: string, value: string) => inner.set(key, value),
+  };
+}
+
 function dataStore(): KVStore {
-  if (process.env.SANTA_STORE === "memory") return memoryStore("santa-shuffle");
-  if (process.env.SANTA_STORE === "stale") return staleStore("santa-shuffle");
-  return blobsStore();
+  const mode = process.env.SANTA_STORE;
+  if (mode === "memory") return withStrongFallback(memoryStore("santa-shuffle"));
+  if (mode === "stale") return withStrongFallback(staleStore("santa-shuffle", 3));
+  if (mode === "stale-long") return withStrongFallback(staleStore("santa-shuffle", 25));
+  if (mode === "stale-nostrong") return withStrongFallback(staleStore("santa-shuffle", 25, true));
+  return withStrongFallback(blobsStore());
 }
 
 // Stale-reading store (local tests only). Simulates Netlify Blobs reads
 // returning stale values for a few reads after a write: a changed write
-// stays invisible for STALE_READS reads, then converges. Re-writing
-// identical content does not re-arm the lag.
-const STALE_READS = 3;
+// stays invisible for `lagReads` reads, then converges. Re-writing
+// identical content does not re-arm the lag. A strong read bypasses the
+// lag entirely (it models a read that skips the edge cache), unless
+// `noStrong` is set, in which case a strong read throws the same
+// BlobsConsistencyError the real SDK throws when the runtime has no
+// uncached edge for strong reads.
 const staleStores = new Map<string, { visible: Map<string, string | null>; pending: Map<string, { value: string; readsLeft: number }> }>();
 
-function staleStore(name: string): KVStore {
+function staleStore(name: string, lagReads: number, noStrong = false): KVStore {
   let state = staleStores.get(name);
   if (!state) {
     state = { visible: new Map<string, string | null>(), pending: new Map<string, { value: string; readsLeft: number }>() };
@@ -88,7 +134,23 @@ function staleStore(name: string): KVStore {
   }
   const { visible, pending } = state;
   return {
-    get: async (key: string) => {
+    get: async (key: string, opts?: { strong?: boolean }) => {
+      if (opts?.strong) {
+        if (noStrong) {
+          const err = new Error(
+            "Netlify Blobs has failed to perform a read using strong consistency because the environment has not been configured with a 'uncachedEdgeURL' property",
+          );
+          err.name = "BlobsConsistencyError";
+          throw err;
+        }
+        const strongPending = pending.get(key);
+        if (strongPending) {
+          visible.set(key, strongPending.value);
+          pending.delete(key);
+          return strongPending.value;
+        }
+        return visible.get(key) ?? null;
+      }
       const p = pending.get(key);
       if (p) {
         if (p.readsLeft > 0) {
@@ -105,7 +167,7 @@ function staleStore(name: string): KVStore {
       const p = pending.get(key);
       const effective = p ? p.value : (visible.get(key) ?? null);
       if (effective === value) return;
-      pending.set(key, { value, readsLeft: STALE_READS });
+      pending.set(key, { value, readsLeft: lagReads });
     },
   };
 }
@@ -143,7 +205,7 @@ function newToken(): string {
 }
 
 async function loadGroup(store: KVStore, id: string): Promise<Group | null> {
-  const raw = await store.get(`group:${id}`);
+  const raw = await store.get(`group:${id}`, { strong: true });
   if (!raw) return null;
   try {
     return JSON.parse(raw) as Group;
@@ -156,10 +218,11 @@ async function saveGroup(store: KVStore, group: Group): Promise<void> {
   await store.set(`group:${group.id}`, JSON.stringify(group));
 }
 
-// Netlify Blobs reads can return stale values for seconds after a write,
-// so a plain read-modify-write can silently drop a concurrent update. Every
-// mutation therefore saves, re-reads, and compares; on mismatch it reloads
-// the freshest state, re-applies the mutation idempotently, and retries.
+// Netlify Blobs edge reads can return stale values for seconds after a
+// write, so a plain read-modify-write can silently drop an update. All
+// loads use strong reads (see withStrongFallback), and every mutation
+// additionally saves, re-reads, and compares; on mismatch it reloads the
+// freshest state, re-applies the mutation idempotently, and retries.
 const VERIFY_ATTEMPTS = 8;
 const VERIFY_BACKOFF_MS = [250, 250, 500, 500, 1000, 1000, 2000, 2000];
 
@@ -246,7 +309,7 @@ export default async (req: Request, _context: Context): Promise<Response> => {
   const store = dataStore();
 
   if (path === "/api/health" && req.method === "GET") {
-    return json({ ok: true, app: "santa-shuffle" });
+    return json({ ok: true, app: "santa-shuffle", consistency: strongReadStatus });
   }
 
   // POST /api/groups - create a group. Returns the organizer token once.
